@@ -39,6 +39,8 @@ public class PdfModel implements AutoCloseable {
     private final File file;
     private final PDDocument document;
     private final PDFRenderer renderer;
+    private final AnnotationStore annotations = new AnnotationStore();
+    private String password;
     private final double[] widths;   // in PDF points (1/72 inch), rotation applied
     private final double[] heights;
 
@@ -80,12 +82,16 @@ public class PdfModel implements AutoCloseable {
      */
     public static PdfModel open(File file, String password) throws IOException {
         PDDocument doc = (password == null) ? Loader.loadPDF(file) : Loader.loadPDF(file, password);
-        return new PdfModel(file, doc);
+        PdfModel model = new PdfModel(file, doc);
+        model.password = password;
+        return model;
     }
 
     public File getFile() {
         return file;
     }
+    public AnnotationStore getAnnotations() { return annotations; }
+    public String getPassword() { return password; }
 
     public int getPageCount() {
         return widths.length;

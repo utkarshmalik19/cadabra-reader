@@ -1,20 +1,27 @@
 package com.cadabra.ui;
 
+import com.cadabra.pdf.Mark;
 import com.cadabra.pdf.PageText;
 import com.cadabra.pdf.PdfModel;
 import com.cadabra.pdf.SearchMatch;
 import javafx.application.Platform;
+import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.ReadOnlyDoubleProperty;
 import javafx.beans.property.ReadOnlyDoubleWrapper;
 import javafx.beans.property.ReadOnlyIntegerProperty;
 import javafx.beans.property.ReadOnlyIntegerWrapper;
+import javafx.beans.property.SimpleObjectProperty;
+import javafx.collections.ListChangeListener;
 import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.geometry.Rectangle2D;
 import javafx.scene.Cursor;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.image.ImageView;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
@@ -25,18 +32,27 @@ import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
 import javafx.scene.shape.Rectangle;
+import javafx.scene.text.Font;
+import javafx.scene.text.FontWeight;
+import javafx.scene.text.Text;
 import javafx.stage.Screen;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * Continuous-scroll PDF viewer with text selection and search highlighting.
+ * Continuous-scroll PDF viewer with text selection, search highlighting and annotation tools.
  * Every page gets a correctly sized placeholder; only pages near the viewport are actually rendered,
  * and pages far away release their image to keep memory low.
  */
 public class PdfViewer extends ScrollPane {
+
+    /** What a mouse drag/click on a page does. */
+    public enum Tool {SELECT, HIGHLIGHT_YELLOW, HIGHLIGHT_GREEN, UNDERLINE, TEXT}
 
     public static final double MIN_ZOOM = 0.25;
     public static final double MAX_ZOOM = 5.0;
@@ -46,9 +62,12 @@ public class PdfViewer extends ScrollPane {
     private static final double MAX_RENDER_PIXELS = 16_000_000; // cap per page bitmap
     private static final double INITIAL_FIT_MAX_ZOOM = 1.5;
 
-    private static final Color HIGHLIGHT = Color.rgb(255, 235, 59, 0.45);
-    private static final Color HIGHLIGHT_ACTIVE = Color.rgb(255, 140, 0, 0.55);
+    private static final Color SEARCH_HIGHLIGHT = Color.rgb(100, 181, 246, 0.45);
+    private static final Color SEARCH_ACTIVE = Color.rgb(255, 140, 0, 0.55);
     private static final Color SELECTION = Color.rgb(0, 120, 215, 0.35);
+    private static final Color MARK_YELLOW = Color.rgb(255, 230, 0, 0.45);
+    private static final Color MARK_GREEN = Color.rgb(80, 220, 80, 0.45);
+    private static final Color MARK_UNDERLINE = Color.rgb(204, 0, 0);
 
     private final VBox pagesBox = new VBox(PAGE_GAP);
     private final List<PageView> pageViews = new ArrayList<>();
@@ -56,12 +75,28 @@ public class PdfViewer extends ScrollPane {
     private final ReadOnlyDoubleWrapper zoom = new ReadOnlyDoubleWrapper(1.0);
     private final ReadOnlyIntegerWrapper currentPage = new ReadOnlyIntegerWrapper(0);
     private final ReadOnlyIntegerWrapper pageCount = new ReadOnlyIntegerWrapper(0);
+    private final ObjectProperty<Tool> tool = new SimpleObjectProperty<>(Tool.SELECT);
 
     private PdfModel model;
     private boolean updateQueued;
     private boolean fitPending;
     private PageView selectedPage;     // page that currently owns the text selection
     private SearchMatch activeMatch;
+    private ContextMenu openMenu;
+
+    /** Redraws the pages whose annotations changed. */
+    private final ListChangeListener<Mark> marksListener = change -> {
+        Set<Integer> pages = new HashSet<>();
+        while (change.next()) {
+            for (Mark m : change.getAddedSubList()) pages.add(m.pageIndex());
+            for (Mark m : change.getRemoved()) pages.add(m.pageIndex());
+        }
+        for (int p : pages) {
+            if (p >= 0 && p < pageViews.size()) {
+                pageViews.get(p).refreshOverlay();
+            }
+        }
+    };
 
     public PdfViewer() {
         pagesBox.setAlignment(Pos.TOP_CENTER);
@@ -72,7 +107,7 @@ public class PdfViewer extends ScrollPane {
         setContent(pagesBox);
         setPannable(false);
         setFitToWidth(false);
-        setStyle("-fx-background: #525659; -fx-background-color: #525659;");
+        setDarkTheme(false);
 
         vvalueProperty().addListener((o, a, b) -> scheduleUpdate());
         viewportBoundsProperty().addListener((o, a, b) -> {
@@ -118,11 +153,23 @@ public class PdfViewer extends ScrollPane {
         return pageCount.get();
     }
 
+    /** The active tool (select / highlight / underline / text). */
+    public ObjectProperty<Tool> toolProperty() {
+        return tool;
+    }
+
+    /** Darker surround behind the pages in dark mode. */
+    public void setDarkTheme(boolean dark) {
+        String c = dark ? "#1e1f22" : "#525659";
+        setStyle("-fx-background: " + c + "; -fx-background-color: " + c + ";");
+    }
+
     // ---------------------------------------------------------------- document
 
     public void setDocument(PdfModel newModel) {
         closeDocument();
         model = newModel;
+        model.getAnnotations().getMarks().addListener(marksListener);
 
         for (int i = 0; i < model.getPageCount(); i++) {
             pageViews.add(new PageView(i, model.getPageWidth(i), model.getPageHeight(i)));
@@ -144,6 +191,10 @@ public class PdfViewer extends ScrollPane {
 
     /** Frees pages and closes the underlying document. Safe to call more than once. */
     public void closeDocument() {
+        if (openMenu != null) {
+            openMenu.hide();
+            openMenu = null;
+        }
         for (PageView pv : pageViews) {
             pv.release();
         }
@@ -153,6 +204,7 @@ public class PdfViewer extends ScrollPane {
         activeMatch = null;
         fitPending = false;
         if (model != null) {
+            model.getAnnotations().getMarks().removeListener(marksListener);
             model.close();
             model = null;
         }
@@ -236,6 +288,30 @@ public class PdfViewer extends ScrollPane {
         content.putString(s);
         Clipboard.getSystemClipboard().setContent(content);
         return true;
+    }
+
+    // ---------------------------------------------------------------- annotations
+
+    /** Removes the most recently added annotation. */
+    public void undoLastMark() {
+        if (model != null) {
+            model.getAnnotations().undo();
+        }
+    }
+
+    private static Mark.Type markupTypeFor(Tool t) {
+        return switch (t) {
+            case HIGHLIGHT_YELLOW -> Mark.Type.HIGHLIGHT_YELLOW;
+            case HIGHLIGHT_GREEN -> Mark.Type.HIGHLIGHT_GREEN;
+            case UNDERLINE -> Mark.Type.UNDERLINE;
+            default -> null;
+        };
+    }
+
+    private void showMenu(ContextMenu menu, double screenX, double screenY) {
+        if (openMenu != null) openMenu.hide();
+        openMenu = menu;
+        menu.show(this, screenX, screenY);
     }
 
     // ---------------------------------------------------------------- search highlights
@@ -330,7 +406,7 @@ public class PdfViewer extends ScrollPane {
         final double pageHeight;
 
         private final ImageView imageView = new ImageView();
-        private final Pane overlay = new Pane(); // search highlights + text selection
+        private final Pane overlay = new Pane(); // annotations + search highlights + text selection
         private volatile int token;              // bumped to invalidate in-flight renders
         private double renderedScale = -1;
         private double pendingScale = -1;
@@ -356,14 +432,21 @@ public class PdfViewer extends ScrollPane {
 
             imageView.setPreserveRatio(false);
             imageView.setSmooth(true);
-            overlay.setMouseTransparent(true);
+            // only the annotation hit-areas inside the overlay take mouse events, the rest passes through
+            overlay.setPickOnBounds(false);
 
             setStyle("-fx-background-color: white; "
                     + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.45), 10, 0, 0, 2);");
-            setCursor(Cursor.TEXT);
             getChildren().addAll(placeholder, imageView, overlay);
             applySize();
-            installSelectionHandlers();
+            installMouseHandlers();
+
+            updateCursor();
+            tool.addListener((o, a, b) -> updateCursor());
+        }
+
+        private void updateCursor() {
+            setCursor(tool.get() == Tool.TEXT ? Cursor.CROSSHAIR : Cursor.TEXT);
         }
 
         double pageHeightPx() {
@@ -447,12 +530,13 @@ public class PdfViewer extends ScrollPane {
             refreshOverlay();
         }
 
-        // ------------------------------------------------------------ selection
+        // ------------------------------------------------------------ mouse: selection + tools
 
-        private void installSelectionHandlers() {
+        private void installMouseHandlers() {
             setOnMousePressed(e -> {
                 if (e.getButton() != MouseButton.PRIMARY) return;
                 PdfViewer.this.requestFocus();
+                if (openMenu != null) openMenu.hide();
                 if (selectedPage != null && selectedPage != this) {
                     selectedPage.clearSelection();
                 }
@@ -479,7 +563,19 @@ public class PdfViewer extends ScrollPane {
                 refreshOverlay();
             });
 
-            setOnMouseReleased(e -> pressing = false);
+            setOnMouseReleased(e -> {
+                if (e.getButton() != MouseButton.PRIMARY || !pressing) return;
+                pressing = false;
+                Tool t = tool.get();
+                Mark.Type type = markupTypeFor(t);
+                if (type != null) {
+                    applyMarkup(type);               // highlight / underline tool: apply right away
+                } else if (t == Tool.TEXT) {
+                    double z = zoom.get();
+                    boolean wasClick = Math.hypot(e.getX() / z - pressX, e.getY() / z - pressY) < 3;
+                    if (wasClick) promptText(pressX, pressY);
+                }
+            });
 
             // double-click selects a word
             setOnMouseClicked(e -> {
@@ -490,8 +586,53 @@ public class PdfViewer extends ScrollPane {
                         selStart = w[0];
                         selEnd = w[1];
                         refreshOverlay();
+                        Mark.Type type = markupTypeFor(tool.get());
+                        if (type != null) applyMarkup(type);
                     }
                 }
+            });
+
+            // right-click on empty page area
+            setOnContextMenuRequested(e -> {
+                ContextMenu menu = new ContextMenu();
+                if (!getSelectedText().isEmpty()) {
+                    MenuItem copy = new MenuItem("Copy");
+                    copy.setOnAction(a -> copySelection());
+                    MenuItem yellow = new MenuItem("Highlight Yellow");
+                    yellow.setOnAction(a -> applyMarkup(Mark.Type.HIGHLIGHT_YELLOW));
+                    MenuItem green = new MenuItem("Highlight Green");
+                    green.setOnAction(a -> applyMarkup(Mark.Type.HIGHLIGHT_GREEN));
+                    MenuItem underline = new MenuItem("Underline");
+                    underline.setOnAction(a -> applyMarkup(Mark.Type.UNDERLINE));
+                    menu.getItems().addAll(copy, new SeparatorMenuItem(), yellow, green, underline,
+                            new SeparatorMenuItem());
+                }
+                double px = e.getX() / zoom.get();
+                double py = e.getY() / zoom.get();
+                MenuItem addText = new MenuItem("Add Text Here…");
+                addText.setOnAction(a -> promptText(px, py));
+                menu.getItems().add(addText);
+                showMenu(menu, e.getScreenX(), e.getScreenY());
+                e.consume();
+            });
+        }
+
+        private void applyMarkup(Mark.Type type) {
+            if (model == null || pageText == null || selStart < 0 || selEnd <= selStart) return;
+            List<Rectangle2D> rects = pageText.rectsFor(selStart, selEnd);
+            if (rects.isEmpty()) return;
+            model.getAnnotations().add(Mark.markup(type, index, rects));
+            clearSelection();
+        }
+
+        private void promptText(double x, double y) {
+            if (model == null || getScene() == null) return;
+            Optional<TextNoteDialog.Result> result =
+                    TextNoteDialog.show(getScene().getWindow(), getScene().getRoot().getStyle());
+            result.ifPresent(r -> {
+                if (model == null) return;
+                // the click is the top-left of the text, so move down to the first baseline
+                model.getAnnotations().add(Mark.text(index, r.text(), r.bold(), r.size(), x, y + r.size() * 0.85));
             });
         }
 
@@ -525,11 +666,17 @@ public class PdfViewer extends ScrollPane {
 
         // ------------------------------------------------------------ overlay drawing
 
-        private void refreshOverlay() {
+        void refreshOverlay() {
             overlay.getChildren().clear();
             double z = zoom.get();
+
+            if (model != null) {
+                for (Mark m : model.getAnnotations().getMarks()) {
+                    if (m.pageIndex() == index) addMarkNodes(m, z);
+                }
+            }
             for (SearchMatch m : matches) {
-                Color c = (m == active) ? HIGHLIGHT_ACTIVE : HIGHLIGHT;
+                Color c = (m == active) ? SEARCH_ACTIVE : SEARCH_HIGHLIGHT;
                 for (Rectangle2D r : m.rects()) {
                     overlay.getChildren().add(box(r, z, c));
                 }
@@ -539,6 +686,57 @@ public class PdfViewer extends ScrollPane {
                     overlay.getChildren().add(box(r, z, SELECTION));
                 }
             }
+        }
+
+        private void addMarkNodes(Mark m, double z) {
+            switch (m.type()) {
+                case HIGHLIGHT_YELLOW, HIGHLIGHT_GREEN -> {
+                    Color c = (m.type() == Mark.Type.HIGHLIGHT_YELLOW) ? MARK_YELLOW : MARK_GREEN;
+                    for (Rectangle2D r : m.rects()) {
+                        overlay.getChildren().add(box(r, z, c));
+                        overlay.getChildren().add(hitArea(r, z, m));
+                    }
+                }
+                case UNDERLINE -> {
+                    for (Rectangle2D r : m.rects()) {
+                        double thickness = Math.max(1.0, 0.9 * z);
+                        Rectangle line = new Rectangle(r.getMinX() * z, (r.getMaxY() + 1.0) * z,
+                                r.getWidth() * z, thickness);
+                        line.setFill(MARK_UNDERLINE);
+                        line.setMouseTransparent(true);
+                        overlay.getChildren().add(line);
+                        overlay.getChildren().add(hitArea(r, z, m));
+                    }
+                }
+                case TEXT -> {
+                    Text t = new Text(m.x() * z, m.y() * z, m.text());
+                    t.setFont(Font.font("Arial", m.bold() ? FontWeight.BOLD : FontWeight.NORMAL, m.fontSize() * z));
+                    t.setFill(Color.BLACK);
+                    t.setMouseTransparent(true);
+                    overlay.getChildren().add(t);
+                    overlay.getChildren().add(hitArea(m.bounds(), z, m));
+                }
+            }
+        }
+
+        /** Invisible rectangle that receives the right-click for one annotation. */
+        private Rectangle hitArea(Rectangle2D r, double z, Mark m) {
+            Rectangle hit = new Rectangle(r.getMinX() * z, r.getMinY() * z, r.getWidth() * z, r.getHeight() * z);
+            hit.setFill(Color.TRANSPARENT);
+            hit.setOnContextMenuRequested(e -> {
+                String label = switch (m.type()) {
+                    case TEXT -> "Remove Text";
+                    case UNDERLINE -> "Remove Underline";
+                    default -> "Remove Highlight";
+                };
+                MenuItem remove = new MenuItem(label);
+                remove.setOnAction(a -> {
+                    if (model != null) model.getAnnotations().remove(m);
+                });
+                showMenu(new ContextMenu(remove), e.getScreenX(), e.getScreenY());
+                e.consume();
+            });
+            return hit;
         }
 
         private Rectangle box(Rectangle2D r, double z, Color color) {

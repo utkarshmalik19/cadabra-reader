@@ -1,22 +1,29 @@
 package com.cadabra;
 
+import com.cadabra.pdf.Mark;
+import com.cadabra.pdf.PdfExporter;
 import com.cadabra.pdf.PdfModel;
 import com.cadabra.ui.DocumentView;
 import com.cadabra.ui.PdfViewer;
 import javafx.application.Application;
 import javafx.beans.binding.Bindings;
 import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleObjectProperty;
 import javafx.concurrent.Task;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.Label;
 import javafx.scene.control.Menu;
 import javafx.scene.control.MenuBar;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.RadioMenuItem;
 import javafx.scene.control.Separator;
 import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.Tab;
@@ -24,6 +31,8 @@ import javafx.scene.control.TabPane;
 import javafx.scene.control.TextField;
 import javafx.scene.control.TextInputControl;
 import javafx.scene.control.TextInputDialog;
+import javafx.scene.control.ToggleButton;
+import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.ToolBar;
 import javafx.scene.control.Tooltip;
 import javafx.scene.input.Dragboard;
@@ -34,11 +43,15 @@ import javafx.scene.input.TransferMode;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import javafx.scene.paint.Color;
+import javafx.scene.shape.Rectangle;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
+import javafx.stage.WindowEvent;
 import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -51,14 +64,19 @@ public class CadabraApp extends Application {
 
     private final Preferences prefs = Preferences.userNodeForPackage(CadabraApp.class);
     private final RecentFiles recent = new RecentFiles(prefs);
+    private final ThemeManager theme = new ThemeManager(prefs);
 
     private final TabPane tabPane = new TabPane();
     private final BooleanProperty noDocument = new SimpleBooleanProperty(true);
+    private final ObjectProperty<PdfViewer.Tool> tool = new SimpleObjectProperty<>(PdfViewer.Tool.SELECT);
     private final TextField pageField = new TextField("0");
     private final Label totalLabel = new Label("/ 0");
     private final Label zoomLabel = new Label("—");
     private final Menu recentMenu = new Menu("Open Recent");
+
     private Stage stage;
+    private BorderPane root;
+    private StackPane center;
 
     @Override
     public void start(Stage stage) {
@@ -68,16 +86,25 @@ public class CadabraApp extends Application {
         tabPane.getSelectionModel().selectedItemProperty().addListener((o, a, b) -> updateToolbar());
         tabPane.visibleProperty().bind(Bindings.isNotEmpty(tabPane.getTabs()));
 
-        BorderPane root = new BorderPane();
+        root = new BorderPane();
         root.setTop(new VBox(buildMenuBar(), buildToolBar()));
-        root.setCenter(buildCenter());
+        center = buildCenter();
+        root.setCenter(center);
 
-        Scene scene = new Scene(root, 1100, 780);
+        Scene scene = new Scene(root, 1200, 780);
         setupDragAndDrop(scene);
 
+        theme.darkProperty().addListener((o, a, b) -> applyTheme());
+        applyTheme();
+
+        stage.setOnCloseRequest(e -> {
+            if (!confirmDiscardAll()) e.consume();
+        });
         stage.setTitle(APP_NAME);
         stage.setScene(scene);
         stage.show();
+
+        theme.startWatching();
 
         // allow: java -jar cadabra.jar a.pdf b.pdf
         for (String arg : getParameters().getRaw()) {
@@ -87,9 +114,39 @@ public class CadabraApp extends Application {
 
     @Override
     public void stop() {
+        theme.stop();
         for (Tab t : new ArrayList<>(tabPane.getTabs())) {
             ((DocumentView) t.getContent()).close();
         }
+    }
+
+    // ---------------------------------------------------------------- theme
+
+    private void applyTheme() {
+        boolean dark = theme.isDark();
+        root.setStyle(theme.style());
+        center.setStyle("-fx-background-color: " + (dark ? "#1e1f22" : "#525659") + ";");
+        for (Tab t : tabPane.getTabs()) {
+            ((DocumentView) t.getContent()).setDark(dark);
+        }
+    }
+
+    private Menu buildThemeMenu() {
+        ToggleGroup group = new ToggleGroup();
+        Menu menu = new Menu("Theme");
+        for (ThemeManager.Mode mode : ThemeManager.Mode.values()) {
+            String label = switch (mode) {
+                case SYSTEM -> "System default";
+                case LIGHT -> "Light";
+                case DARK -> "Dark";
+            };
+            RadioMenuItem item = new RadioMenuItem(label);
+            item.setToggleGroup(group);
+            item.setSelected(mode == theme.getMode());
+            item.setOnAction(e -> theme.setMode(mode));
+            menu.getItems().add(item);
+        }
+        return menu;
     }
 
     // ---------------------------------------------------------------- helpers
@@ -138,11 +195,16 @@ public class CadabraApp extends Application {
                 item("Open…", shortcut(KeyCode.O), this::showOpenDialog, false),
                 recentMenu,
                 new SeparatorMenuItem(),
+                item("Save As…", new KeyCodeCombination(KeyCode.S, KeyCombination.SHORTCUT_DOWN,
+                        KeyCombination.SHIFT_DOWN), this::saveAs, true),
+                new SeparatorMenuItem(),
                 item("Close Tab", shortcut(KeyCode.W), this::closeCurrentTab, true),
                 new SeparatorMenuItem(),
-                item("Exit", shortcut(KeyCode.Q), () -> stage.close(), false));
+                item("Exit", shortcut(KeyCode.Q),
+                        () -> stage.fireEvent(new WindowEvent(stage, WindowEvent.WINDOW_CLOSE_REQUEST)), false));
 
         Menu edit = new Menu("Edit", null,
+                item("Undo Annotation", shortcut(KeyCode.Z), this::undo, true),
                 item("Copy", shortcut(KeyCode.C), this::copy, true),
                 new SeparatorMenuItem(),
                 item("Find…", shortcut(KeyCode.F), () -> currentView().showSearch(), true),
@@ -156,7 +218,9 @@ public class CadabraApp extends Application {
                 item("Zoom In", shortcut(KeyCode.EQUALS), () -> currentView().getViewer().zoomIn(), true),
                 item("Zoom Out", shortcut(KeyCode.MINUS), () -> currentView().getViewer().zoomOut(), true),
                 item("Actual Size", shortcut(KeyCode.DIGIT0), () -> currentView().getViewer().actualSize(), true),
-                item("Fit Width", shortcut(KeyCode.DIGIT1), () -> currentView().getViewer().fitWidth(), true));
+                item("Fit Width", shortcut(KeyCode.DIGIT1), () -> currentView().getViewer().fitWidth(), true),
+                new SeparatorMenuItem(),
+                buildThemeMenu());
 
         MenuBar bar = new MenuBar(file, edit, view);
         bar.setUseSystemMenuBar(true); // native menu bar on macOS
@@ -232,7 +296,57 @@ public class CadabraApp extends Application {
         }
 
         return new ToolBar(open, sidebar, new Separator(), prev, pageField, totalLabel, next,
-                new Separator(), zoomOut, zoomLabel, zoomIn, fit, new Separator(), find);
+                new Separator(), zoomOut, zoomLabel, zoomIn, fit, new Separator(), find,
+                new Separator(), buildToolButtons());
+    }
+
+    /** Select / highlight yellow / highlight green / underline / add text. */
+    private javafx.scene.layout.HBox buildToolButtons() {
+        ToggleGroup group = new ToggleGroup();
+
+        ToggleButton select = toolButton("Select", null, "Select and copy text", PdfViewer.Tool.SELECT, group);
+
+        ToggleButton yellow = toolButton("", swatch("#ffe600"),
+                "Highlight selected text in yellow", PdfViewer.Tool.HIGHLIGHT_YELLOW, group);
+        ToggleButton green = toolButton("", swatch("#50dc50"),
+                "Highlight selected text in green", PdfViewer.Tool.HIGHLIGHT_GREEN, group);
+
+        ToggleButton underline = toolButton("U", null, "Underline selected text", PdfViewer.Tool.UNDERLINE, group);
+        underline.setUnderline(true);
+
+        ToggleButton text = toolButton("T", null, "Add text (click on the page)", PdfViewer.Tool.TEXT, group);
+        text.setStyle("-fx-font-weight: bold;");
+
+        select.setSelected(true);
+        // never allow "nothing selected"
+        group.selectedToggleProperty().addListener((o, old, now) -> {
+            if (now == null) {
+                if (old != null) group.selectToggle(old);
+                return;
+            }
+            tool.set((PdfViewer.Tool) now.getUserData());
+        });
+
+        javafx.scene.layout.HBox box = new javafx.scene.layout.HBox(4, select, yellow, green, underline, text);
+        box.setAlignment(Pos.CENTER_LEFT);
+        return box;
+    }
+
+    private ToggleButton toolButton(String text, Node graphic, String tip, PdfViewer.Tool t, ToggleGroup group) {
+        ToggleButton b = new ToggleButton(text, graphic);
+        b.setTooltip(new Tooltip(tip));
+        b.setToggleGroup(group);
+        b.setUserData(t);
+        b.disableProperty().bind(noDocument);
+        return b;
+    }
+
+    private Rectangle swatch(String color) {
+        Rectangle r = new Rectangle(14, 14, Color.web(color));
+        r.setArcWidth(3);
+        r.setArcHeight(3);
+        r.setStroke(Color.rgb(0, 0, 0, 0.35));
+        return r;
     }
 
     private StackPane buildCenter() {
@@ -240,10 +354,7 @@ public class CadabraApp extends Application {
         welcome.setStyle("-fx-text-fill: #d0d0d0; -fx-font-size: 18px;");
         welcome.visibleProperty().bind(Bindings.isEmpty(tabPane.getTabs()));
         welcome.setMouseTransparent(true);
-
-        StackPane center = new StackPane(tabPane, welcome);
-        center.setStyle("-fx-background-color: #525659;");
-        return center;
+        return new StackPane(tabPane, welcome);
     }
 
     private void setupDragAndDrop(Scene scene) {
@@ -279,6 +390,18 @@ public class CadabraApp extends Application {
         DocumentView v = currentView();
         if (v != null) {
             v.getViewer().copySelection();
+        }
+    }
+
+    private void undo() {
+        Node focus = stage.getScene().getFocusOwner();
+        if (focus instanceof TextInputControl text) {
+            text.undo();
+            return;
+        }
+        DocumentView v = currentView();
+        if (v != null) {
+            v.getViewer().undoLastMark();
         }
     }
 
@@ -341,10 +464,19 @@ public class CadabraApp extends Application {
 
     private void addDocumentTab(File file, PdfModel model) {
         DocumentView view = new DocumentView(model);
+        view.getViewer().toolProperty().bind(tool); // the toolbar's tool applies to every tab
+        view.setDark(theme.isDark());
 
         Tab tab = new Tab(file.getName(), view);
         tab.setTooltip(new Tooltip(file.getAbsolutePath()));
+        tab.setOnCloseRequest(e -> {
+            if (!confirmDiscard(view)) e.consume();
+        });
         tab.setOnClosed(e -> view.close()); // fired when the user clicks the tab's X
+
+        // a leading bullet marks unsaved annotations
+        model.getAnnotations().dirtyProperty().addListener((o, a, dirty) ->
+                tab.setText((dirty ? "• " : "") + file.getName()));
 
         view.getViewer().currentPageProperty().addListener((o, a, b) -> {
             if (view == currentView()) updateToolbar();
@@ -359,14 +491,105 @@ public class CadabraApp extends Application {
 
     private void closeCurrentTab() {
         Tab tab = tabPane.getSelectionModel().getSelectedItem();
-        if (tab != null) {
-            tabPane.getTabs().remove(tab);
-            ((DocumentView) tab.getContent()).close();
+        if (tab == null) return;
+        DocumentView view = (DocumentView) tab.getContent();
+        if (!confirmDiscard(view)) return;
+        tabPane.getTabs().remove(tab);
+        view.close();
+    }
+
+    // ---------------------------------------------------------------- saving
+
+    /**
+     * Writes the PDF plus all annotations to a NEW file. The file open in Cadabra cannot be overwritten
+     * while it is open, so a different name is required.
+     */
+    private void saveAs() {
+        DocumentView view = currentView();
+        if (view == null) return;
+        PdfModel model = view.getModel();
+
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Save PDF with annotations");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("PDF files", "*.pdf"));
+        File dir = model.getFile().getParentFile();
+        if (dir != null && dir.isDirectory()) chooser.setInitialDirectory(dir);
+        String base = model.getFile().getName().replaceFirst("(?i)\\.pdf$", "");
+        chooser.setInitialFileName(base + "-annotated.pdf");
+
+        File chosen = chooser.showSaveDialog(stage);
+        if (chosen == null) return;
+        final File target = chosen.getName().toLowerCase().endsWith(".pdf")
+                ? chosen : new File(chosen.getParentFile(), chosen.getName() + ".pdf");
+
+        if (sameFile(target, model.getFile())) {
+            showError("Choose a different file name",
+                    "This PDF is open in Cadabra, so it can't be overwritten. Save it under a new name.");
+            return;
+        }
+
+        final List<Mark> marks = model.getAnnotations().snapshot();
+        Task<Void> task = new Task<>() {
+            @Override
+            protected Void call() throws Exception {
+                PdfExporter.save(model.getFile(), model.getPassword(), marks, target);
+                return null;
+            }
+        };
+        task.setOnSucceeded(e -> {
+            model.getAnnotations().markClean();
+            Alert done = new Alert(Alert.AlertType.INFORMATION);
+            theme.style(done);
+            done.setTitle(APP_NAME);
+            done.setHeaderText("Saved");
+            done.setContentText(target.getAbsolutePath());
+            done.show();
+        });
+        task.setOnFailed(e -> showError("Could not save " + target.getName(),
+                String.valueOf(task.getException().getMessage())));
+        Thread t = new Thread(task, "cadabra-save");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean sameFile(File a, File b) {
+        try {
+            return a.getCanonicalFile().equals(b.getCanonicalFile());
+        } catch (IOException e) {
+            return a.getAbsoluteFile().equals(b.getAbsoluteFile());
         }
     }
 
+    private boolean confirmDiscard(DocumentView view) {
+        if (!view.getModel().getAnnotations().isDirty()) return true;
+
+        Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
+        theme.style(alert);
+        alert.setTitle(APP_NAME);
+        alert.setHeaderText("Discard annotations?");
+        alert.setContentText("\"" + view.getFile().getName() + "\" has annotations that are not saved. "
+                + "Cancel and use File → Save As… to keep them.");
+        ButtonType discard = new ButtonType("Discard", ButtonBar.ButtonData.OK_DONE);
+        alert.getButtonTypes().setAll(discard, ButtonType.CANCEL);
+        return alert.showAndWait().filter(b -> b == discard).isPresent();
+    }
+
+    private boolean confirmDiscardAll() {
+        for (Tab t : tabPane.getTabs()) {
+            DocumentView v = (DocumentView) t.getContent();
+            if (v.getModel().getAnnotations().isDirty()) {
+                tabPane.getSelectionModel().select(t);
+                if (!confirmDiscard(v)) return false;
+            }
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------------- dialogs
+
     private void askPassword(File file) {
         TextInputDialog dialog = new TextInputDialog();
+        theme.style(dialog);
         dialog.setTitle("Password required");
         dialog.setHeaderText(file.getName() + " is password protected.");
         dialog.setContentText("Password:");
@@ -376,6 +599,7 @@ public class CadabraApp extends Application {
 
     private void showError(String header, String message) {
         Alert alert = new Alert(Alert.AlertType.ERROR);
+        theme.style(alert);
         alert.setTitle(APP_NAME);
         alert.setHeaderText(header);
         alert.setContentText(message);

@@ -56,7 +56,8 @@ public class DocumentView extends BorderPane {
     public File getFile() {
         return model.getFile();
     }
-
+    public PdfModel getModel() { return model; }
+    public void setDark(boolean dark) { viewer.setDarkTheme(dark); }
     public void showSearch() {
         searchBar.show();
     }

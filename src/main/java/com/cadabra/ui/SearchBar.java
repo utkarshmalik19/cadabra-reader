@@ -82,8 +82,7 @@ public class SearchBar extends HBox {
         getChildren().addAll(new Label("Find:"), field, prev, next, matchCase, status, spacer, close);
         setAlignment(Pos.CENTER_LEFT);
         setPadding(new Insets(6, 10, 6, 10));
-        setStyle("-fx-background-color: #ececec; -fx-border-color: #c8c8c8; -fx-border-width: 0 0 1 0;");
-        setVisible(false);
+        setStyle("-fx-background-color: derive(-fx-base, 8%); -fx-border-color: derive(-fx-base, -20%); -fx-border-width: 0 0 1 0;");        setVisible(false);
         setManaged(false);
     }
 

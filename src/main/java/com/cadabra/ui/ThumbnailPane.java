@@ -43,8 +43,7 @@ public class ThumbnailPane extends ListView<Integer> {
         this.model = model;
         this.viewer = viewer;
 
-        setStyle("-fx-control-inner-background: #3c3f41; -fx-control-inner-background-alt: #3c3f41;");
-        getItems().setAll(IntStream.range(0, model.getPageCount()).boxed().toList());
+        setStyle("-fx-control-inner-background: derive(-fx-base, -6%); -fx-control-inner-background-alt: derive(-fx-base, -6%);");        getItems().setAll(IntStream.range(0, model.getPageCount()).boxed().toList());
         setCellFactory(lv -> new ThumbCell());
 
         getSelectionModel().selectedIndexProperty().addListener((o, a, b) -> {

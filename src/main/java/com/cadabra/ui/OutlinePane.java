@@ -22,7 +22,7 @@ public class OutlinePane extends StackPane {
     public OutlinePane(PdfModel model, PdfViewer viewer) {
         this.viewer = viewer;
 
-        tree.setStyle("-fx-control-inner-background: #3c3f41;");
+        tree.setStyle("-fx-control-inner-background: derive(-fx-base, -6%);");
         tree.setShowRoot(false);
         tree.setRoot(new TreeItem<>());
         tree.setVisible(false);
@@ -48,8 +48,7 @@ public class OutlinePane extends StackPane {
             }
         });
 
-        message.setStyle("-fx-text-fill: #cccccc;");
-        setStyle("-fx-background-color: #3c3f41;");
+        setStyle("-fx-background-color: derive(-fx-base, -6%);");
         getChildren().addAll(tree, message);
 
         model.getOutlineAsync().whenComplete((entries, err) -> Platform.runLater(() -> {
