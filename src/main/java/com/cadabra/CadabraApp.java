@@ -12,6 +12,7 @@ import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleObjectProperty;
 import javafx.concurrent.Task;
+import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.Scene;
@@ -41,6 +42,7 @@ import javafx.scene.input.KeyCodeCombination;
 import javafx.scene.input.KeyCombination;
 import javafx.scene.input.TransferMode;
 import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
@@ -66,7 +68,8 @@ public class CadabraApp extends Application {
     private final RecentFiles recent = new RecentFiles(prefs);
     private final ThemeManager theme = new ThemeManager(prefs);
 
-    private final TabPane tabPane = new TabPane();
+    private final TabPane tabPane = new TabPane();          // header strip only (no content)
+    private final StackPane contentHolder = new StackPane(); // shows the selected tab's DocumentView
     private final BooleanProperty noDocument = new SimpleBooleanProperty(true);
     private final ObjectProperty<PdfViewer.Tool> tool = new SimpleObjectProperty<>(PdfViewer.Tool.SELECT);
     private final TextField pageField = new TextField("0");
@@ -83,11 +86,18 @@ public class CadabraApp extends Application {
         this.stage = stage;
 
         tabPane.setTabClosingPolicy(TabPane.TabClosingPolicy.ALL_TABS);
-        tabPane.getSelectionModel().selectedItemProperty().addListener((o, a, b) -> updateToolbar());
+        tabPane.setMaxHeight(Region.USE_PREF_SIZE);
+        tabPane.getSelectionModel().selectedItemProperty().addListener((o, a, b) -> {
+            showSelectedTab();
+            updateToolbar();
+        });
         tabPane.visibleProperty().bind(Bindings.isNotEmpty(tabPane.getTabs()));
+        tabPane.managedProperty().bind(tabPane.visibleProperty());
 
         root = new BorderPane();
-        root.setTop(new VBox(buildMenuBar(), buildToolBar()));
+        // top to bottom: menu, document tabs, toolbar
+        root.setTop(new VBox(buildMenuBar(), tabPane, buildToolBar()));
+        root.setRight(buildSideBar());
         center = buildCenter();
         root.setCenter(center);
 
@@ -103,6 +113,7 @@ public class CadabraApp extends Application {
         stage.setTitle(APP_NAME);
         stage.setScene(scene);
         stage.show();
+        WindowTheme.apply(stage, theme.isDark());
 
         theme.startWatching();
 
@@ -116,7 +127,7 @@ public class CadabraApp extends Application {
     public void stop() {
         theme.stop();
         for (Tab t : new ArrayList<>(tabPane.getTabs())) {
-            ((DocumentView) t.getContent()).close();
+            (viewOf(t)).close();
         }
     }
 
@@ -126,8 +137,9 @@ public class CadabraApp extends Application {
         boolean dark = theme.isDark();
         root.setStyle(theme.style());
         center.setStyle("-fx-background-color: " + (dark ? "#1e1f22" : "#525659") + ";");
+        WindowTheme.apply(stage, dark);
         for (Tab t : tabPane.getTabs()) {
-            ((DocumentView) t.getContent()).setDark(dark);
+            (viewOf(t)).setDark(dark);
         }
     }
 
@@ -151,9 +163,18 @@ public class CadabraApp extends Application {
 
     // ---------------------------------------------------------------- helpers
 
+    private static DocumentView viewOf(Tab t) {
+        return (DocumentView) t.getUserData();
+    }
+
+    private void showSelectedTab() {
+        DocumentView v = currentView();
+        contentHolder.getChildren().setAll(v == null ? List.<Node>of() : List.<Node>of(v));
+    }
+
     private DocumentView currentView() {
         Tab t = tabPane.getSelectionModel().getSelectedItem();
-        return t == null ? null : (DocumentView) t.getContent();
+        return t == null ? null : viewOf(t);
     }
 
     private static KeyCodeCombination shortcut(KeyCode code) {
@@ -252,6 +273,7 @@ public class CadabraApp extends Application {
         recentMenu.getItems().add(clear);
     }
 
+    /** Top toolbar: open, sidebar, annotation tools, find. */
     private ToolBar buildToolBar() {
         Button open = new Button("Open");
         open.setOnAction(e -> showOpenDialog());
@@ -260,13 +282,26 @@ public class CadabraApp extends Application {
         sidebar.setTooltip(new Tooltip("Toggle sidebar (F4)"));
         sidebar.setOnAction(e -> currentView().toggleSidebar());
 
-        Button prev = new Button("◀");
-        prev.setOnAction(e -> currentView().getViewer().previousPage());
-        Button next = new Button("▶");
-        next.setOnAction(e -> currentView().getViewer().nextPage());
+        Button find = new Button("Find");
+        find.setTooltip(new Tooltip("Find in document (Ctrl+F)"));
+        find.setOnAction(e -> currentView().showSearch());
 
-        pageField.setPrefColumnCount(3);
+        for (Node n : new Node[]{sidebar, find}) {
+            n.disableProperty().bind(noDocument);
+        }
+
+        return new ToolBar(open, sidebar, new Separator(), buildToolButtons(), new Separator(), find);
+    }
+
+    /** Vertical bar on the right: page navigation and zoom (only visible while a document is open). */
+    private ToolBar buildSideBar() {
+        Button prev = sideButton("▲", "Previous page", () -> currentView().getViewer().previousPage());
+        Button next = sideButton("▼", "Next page", () -> currentView().getViewer().nextPage());
+
+        pageField.setPrefWidth(46);
+        pageField.setMaxWidth(46);
         pageField.setAlignment(Pos.CENTER);
+        pageField.setTooltip(new Tooltip("Go to page"));
         pageField.setOnAction(e -> {
             DocumentView v = currentView();
             if (v == null) return;
@@ -278,26 +313,30 @@ public class CadabraApp extends Application {
             pageField.setText(String.valueOf(v.getViewer().getCurrentPage() + 1));
             v.getViewer().requestFocus();
         });
+        totalLabel.setPrefWidth(46);
+        totalLabel.setAlignment(Pos.CENTER);
 
-        Button zoomOut = new Button("−");
-        zoomOut.setOnAction(e -> currentView().getViewer().zoomOut());
-        zoomLabel.setMinWidth(48);
+        Button zoomIn = sideButton("+", "Zoom in", () -> currentView().getViewer().zoomIn());
+        Button zoomOut = sideButton("−", "Zoom out", () -> currentView().getViewer().zoomOut());
+        zoomLabel.setPrefWidth(46);
         zoomLabel.setAlignment(Pos.CENTER);
-        Button zoomIn = new Button("+");
-        zoomIn.setOnAction(e -> currentView().getViewer().zoomIn());
-        Button fit = new Button("Fit width");
-        fit.setOnAction(e -> currentView().getViewer().fitWidth());
+        Button fit = sideButton("Fit", "Fit width", () -> currentView().getViewer().fitWidth());
+        Button actual = sideButton("1:1", "Actual size (100%)", () -> currentView().getViewer().actualSize());
 
-        Button find = new Button("Find");
-        find.setOnAction(e -> currentView().showSearch());
+        ToolBar bar = new ToolBar(prev, pageField, totalLabel, next, new Separator(),
+                zoomIn, zoomLabel, zoomOut, new Separator(), fit, actual);
+        bar.setOrientation(Orientation.VERTICAL);
+        bar.visibleProperty().bind(noDocument.not());
+        bar.managedProperty().bind(bar.visibleProperty());
+        return bar;
+    }
 
-        for (Node n : new Node[]{sidebar, prev, next, pageField, zoomOut, zoomIn, fit, find}) {
-            n.disableProperty().bind(noDocument);
-        }
-
-        return new ToolBar(open, sidebar, new Separator(), prev, pageField, totalLabel, next,
-                new Separator(), zoomOut, zoomLabel, zoomIn, fit, new Separator(), find,
-                new Separator(), buildToolButtons());
+    private Button sideButton(String text, String tip, Runnable action) {
+        Button b = new Button(text);
+        b.setPrefWidth(46);
+        b.setTooltip(new Tooltip(tip));
+        b.setOnAction(e -> action.run());
+        return b;
     }
 
     /** Select / highlight yellow / highlight green / underline / add text. */
@@ -354,7 +393,7 @@ public class CadabraApp extends Application {
         welcome.setStyle("-fx-text-fill: #d0d0d0; -fx-font-size: 18px;");
         welcome.visibleProperty().bind(Bindings.isEmpty(tabPane.getTabs()));
         welcome.setMouseTransparent(true);
-        return new StackPane(tabPane, welcome);
+        return new StackPane(contentHolder, welcome);
     }
 
     private void setupDragAndDrop(Scene scene) {
@@ -427,7 +466,7 @@ public class CadabraApp extends Application {
     private void openFile(File file, String password) {
         // already open? just switch to its tab
         for (Tab t : tabPane.getTabs()) {
-            DocumentView v = (DocumentView) t.getContent();
+            DocumentView v = viewOf(t);
             if (v.getFile().getAbsoluteFile().equals(file.getAbsoluteFile())) {
                 tabPane.getSelectionModel().select(t);
                 return;
@@ -467,7 +506,8 @@ public class CadabraApp extends Application {
         view.getViewer().toolProperty().bind(tool); // the toolbar's tool applies to every tab
         view.setDark(theme.isDark());
 
-        Tab tab = new Tab(file.getName(), view);
+        Tab tab = new Tab(file.getName());
+        tab.setUserData(view);
         tab.setTooltip(new Tooltip(file.getAbsolutePath()));
         tab.setOnCloseRequest(e -> {
             if (!confirmDiscard(view)) e.consume();
@@ -492,7 +532,7 @@ public class CadabraApp extends Application {
     private void closeCurrentTab() {
         Tab tab = tabPane.getSelectionModel().getSelectedItem();
         if (tab == null) return;
-        DocumentView view = (DocumentView) tab.getContent();
+        DocumentView view = viewOf(tab);
         if (!confirmDiscard(view)) return;
         tabPane.getTabs().remove(tab);
         view.close();
@@ -576,7 +616,7 @@ public class CadabraApp extends Application {
 
     private boolean confirmDiscardAll() {
         for (Tab t : tabPane.getTabs()) {
-            DocumentView v = (DocumentView) t.getContent();
+            DocumentView v = viewOf(t);
             if (v.getModel().getAnnotations().isDirty()) {
                 tabPane.getSelectionModel().select(t);
                 if (!confirmDiscard(v)) return false;

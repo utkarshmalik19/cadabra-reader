@@ -7,6 +7,8 @@ import javafx.scene.control.SplitPane;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
 import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.Pane;
+import javafx.scene.layout.StackPane;
 
 import java.io.File;
 
@@ -40,7 +42,14 @@ public class DocumentView extends BorderPane {
         sidebar.setMinWidth(160);
         sidebar.setPrefWidth(220);
 
-        BorderPane viewerArea = new BorderPane(viewer);
+        // transparent layer above the viewer: hosts the floating "Copy / Highlight / Underline" bar.
+        // pickOnBounds=false lets every mouse event pass through to the pages except those on the bar itself.
+        Pane floating = new Pane();
+        floating.setPickOnBounds(false);
+        viewer.setFloatingLayer(floating);
+        StackPane viewerStack = new StackPane(viewer, floating);
+
+        BorderPane viewerArea = new BorderPane(viewerStack);
         viewerArea.setTop(searchBar);
 
         split.getItems().addAll(sidebar, viewerArea);
@@ -53,11 +62,18 @@ public class DocumentView extends BorderPane {
         return viewer;
     }
 
+    public PdfModel getModel() {
+        return model;
+    }
+
     public File getFile() {
         return model.getFile();
     }
-    public PdfModel getModel() { return model; }
-    public void setDark(boolean dark) { viewer.setDarkTheme(dark); }
+
+    public void setDark(boolean dark) {
+        viewer.setDarkTheme(dark);
+    }
+
     public void showSearch() {
         searchBar.show();
     }

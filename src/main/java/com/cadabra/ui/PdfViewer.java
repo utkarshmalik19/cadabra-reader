@@ -15,19 +15,27 @@ import javafx.collections.ListChangeListener;
 import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.geometry.Orientation;
+import javafx.geometry.Point2D;
 import javafx.geometry.Rectangle2D;
+import javafx.scene.Node;
 import javafx.scene.Cursor;
+import javafx.scene.control.Button;
 import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.control.Separator;
 import javafx.scene.control.SeparatorMenuItem;
+import javafx.scene.control.Tooltip;
 import javafx.scene.image.ImageView;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.ScrollEvent;
+import javafx.scene.layout.HBox;
 import javafx.scene.layout.Pane;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
@@ -83,6 +91,8 @@ public class PdfViewer extends ScrollPane {
     private PageView selectedPage;     // page that currently owns the text selection
     private SearchMatch activeMatch;
     private ContextMenu openMenu;
+    private Pane floatingLayer;   // supplied by DocumentView, sits on top of the viewer
+    private HBox selectionBar;    // the floating Copy / Highlight / Underline bar
 
     /** Redraws the pages whose annotations changed. */
     private final ListChangeListener<Mark> marksListener = change -> {
@@ -109,7 +119,12 @@ public class PdfViewer extends ScrollPane {
         setFitToWidth(false);
         setDarkTheme(false);
 
-        vvalueProperty().addListener((o, a, b) -> scheduleUpdate());
+        vvalueProperty().addListener((o, a, b) -> {
+            hideSelectionBar();
+            scheduleUpdate();
+        });
+        hvalueProperty().addListener((o, a, b) -> hideSelectionBar());
+        tool.addListener((o, a, b) -> hideSelectionBar());
         viewportBoundsProperty().addListener((o, a, b) -> {
             applyPendingFit();
             scheduleUpdate();
@@ -191,6 +206,7 @@ public class PdfViewer extends ScrollPane {
 
     /** Frees pages and closes the underlying document. Safe to call more than once. */
     public void closeDocument() {
+        hideSelectionBar();
         if (openMenu != null) {
             openMenu.hide();
             openMenu = null;
@@ -238,6 +254,7 @@ public class PdfViewer extends ScrollPane {
         z = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
         if (Math.abs(z - zoom.get()) < 1e-4) return;
         zoom.set(z);
+        hideSelectionBar();
         for (PageView pv : pageViews) {
             pv.applySize();
             pv.invalidate(); // old bitmap stays (scaled) until the new one arrives
@@ -312,6 +329,88 @@ public class PdfViewer extends ScrollPane {
         if (openMenu != null) openMenu.hide();
         openMenu = menu;
         menu.show(this, screenX, screenY);
+    }
+
+    // ---------------------------------------------------------------- floating selection bar
+
+    /** DocumentView passes in a transparent layer stacked above the viewer. */
+    public void setFloatingLayer(Pane layer) {
+        this.floatingLayer = layer;
+    }
+
+    private HBox buildSelectionBar() {
+        Button copy = new Button("Copy");
+        copy.setTooltip(new Tooltip("Copy text"));
+        copy.setOnAction(e -> {
+            copySelection();
+            hideSelectionBar();
+        });
+
+        Button yellow = markButton(swatch(Color.rgb(255, 230, 0)), "", "Highlight yellow", Mark.Type.HIGHLIGHT_YELLOW);
+        Button green = markButton(swatch(Color.rgb(80, 220, 80)), "", "Highlight green", Mark.Type.HIGHLIGHT_GREEN);
+        Button underline = markButton(null, "U", "Underline", Mark.Type.UNDERLINE);
+        underline.setUnderline(true);
+
+        HBox box = new HBox(4, copy, new Separator(Orientation.VERTICAL), yellow, green, underline);
+        box.setAlignment(Pos.CENTER);
+        box.setPadding(new Insets(5));
+        box.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
+        box.setStyle("-fx-background-color: -fx-base; -fx-background-radius: 7;"
+                + "-fx-border-color: derive(-fx-base, -30%); -fx-border-radius: 7;"
+                + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.45), 10, 0, 0, 3);");
+        return box;
+    }
+
+    private Button markButton(Node graphic, String text, String tip, Mark.Type type) {
+        Button b = new Button(text, graphic);
+        b.setTooltip(new Tooltip(tip));
+        b.setOnAction(e -> {
+            if (selectedPage != null) selectedPage.applyMarkup(type);
+            hideSelectionBar();
+        });
+        return b;
+    }
+
+    private static Rectangle swatch(Color color) {
+        Rectangle r = new Rectangle(14, 14, color);
+        r.setArcWidth(3);
+        r.setArcHeight(3);
+        r.setStroke(Color.rgb(0, 0, 0, 0.35));
+        return r;
+    }
+
+    /** Shows the bar just above the selected text (or below it if there is no room above). */
+    private void showSelectionBar(PageView pv) {
+        if (floatingLayer == null || pv.pageText == null || pv.selStart < 0 || pv.selEnd <= pv.selStart) return;
+        List<Rectangle2D> rects = pv.pageText.rectsFor(pv.selStart, pv.selEnd);
+        if (rects.isEmpty()) return;
+
+        if (selectionBar == null) selectionBar = buildSelectionBar();
+        double z = zoom.get();
+        Rectangle2D first = rects.get(0);
+        Rectangle2D last = rects.get(rects.size() - 1);
+        Point2D top = floatingLayer.sceneToLocal(
+                pv.localToScene((first.getMinX() + first.getWidth() / 2) * z, first.getMinY() * z));
+        Point2D bottom = floatingLayer.sceneToLocal(
+                pv.localToScene((last.getMinX() + last.getWidth() / 2) * z, last.getMaxY() * z));
+        if (top == null || bottom == null) return;
+
+        if (!floatingLayer.getChildren().contains(selectionBar)) {
+            floatingLayer.getChildren().add(selectionBar);
+        }
+        selectionBar.applyCss();
+        double w = selectionBar.prefWidth(-1);
+        double h = selectionBar.prefHeight(-1);
+        double x = Math.max(6, Math.min(top.getX() - w / 2, floatingLayer.getWidth() - w - 6));
+        double y = top.getY() - h - 8;
+        if (y < 6) y = bottom.getY() + 8;
+        selectionBar.relocate(x, y);
+    }
+
+    private void hideSelectionBar() {
+        if (floatingLayer != null && selectionBar != null) {
+            floatingLayer.getChildren().remove(selectionBar);
+        }
     }
 
     // ---------------------------------------------------------------- search highlights
@@ -574,6 +673,8 @@ public class PdfViewer extends ScrollPane {
                     double z = zoom.get();
                     boolean wasClick = Math.hypot(e.getX() / z - pressX, e.getY() / z - pressY) < 3;
                     if (wasClick) promptText(pressX, pressY);
+                } else {
+                    showSelectionBar(this);          // Select tool: offer Copy / Highlight / Underline
                 }
             });
 
@@ -588,6 +689,7 @@ public class PdfViewer extends ScrollPane {
                         refreshOverlay();
                         Mark.Type type = markupTypeFor(tool.get());
                         if (type != null) applyMarkup(type);
+                        else if (tool.get() == Tool.SELECT) showSelectionBar(this);
                     }
                 }
             });
@@ -656,6 +758,7 @@ public class PdfViewer extends ScrollPane {
 
         void clearSelection() {
             selStart = selEnd = anchor = -1;
+            hideSelectionBar();
             refreshOverlay();
         }
 
