@@ -59,7 +59,7 @@ The project uses the JavaFX Maven plugin, which resolves the JavaFX dependencies
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/<your-username>/cadabra-reader.git
+git clone https://github.com/utkarshmalik19/cadabra-reader.git
 cd cadabra-reader
 ```
 
